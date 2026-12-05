@@ -1,5 +1,37 @@
 # Strategy
 
+## v3 (current)
+
+Same selective momentum system as v2, one change: **position size
+25% → 50%** (MAX_EXPOSURE 0.25 → 0.50). v2's stops, not its size,
+were what kept practice drawdown at 0.53%; the practice window's
+assets rose 7–10% against BTC and v2 collected only 2.1%. At 50% a
+single stopped trade costs ≈1% of equity (50% × the 2% hard stop),
+which is exactly where the 1% drawdown guard sits, so the guard still
+caps damage while winning trends pay double. Verified with an exact
+replica of the grader (kit harness source, integer pBTC arithmetic;
+the replica reproduces the server's v1 and v2 practice scores to the
+last digit):
+
+| window | v2 | v3 |
+|---|---|---|
+| practice (full) | 1.015582 | **1.031092** |
+| first half | 0.997556 | 0.995003 |
+| second half | 1.013168 | **1.027629** |
+| mirrored (falling market) | 0.992574 | 0.989547 |
+
+v3 final equity on practice: 1.0419 BTC, drawdown 1.04%, 8 trades.
+The mirrored-window cost of the bigger size is ~0.3% — the momentum
+gate keeps the bot in cash through downtrends. Thresholds were swept
+one at a time (momentum gate, stops, cool-off, EMAs, vol cap, DD
+guard): v2's values sit on a plateau, so only size changed. One
+extra entry confirmation was added (close above the fast EMA); it
+changes no practice decision. Two-position and 60–100% sizing
+variants were tested and rejected (worse mirrored/half-window
+balance).
+
+## v2
+
 The bot speaks the btc-ledger/v1 line protocol: one JSON candle in
 (ETH, SOL or RAY quoted in pBTC per whole unit), one JSON decision out
 (`hold`, or `buy`/`sell` with `pct` a whole number from 20 to 100).
@@ -28,8 +60,8 @@ still waiting to fill as open positions.
 
 ## Entries
 
-The bot holds at most one position at a time, sized at a fixed 25%
-of total holdings. A buy needs all of: an uptrend (close above the
+The bot holds at most one position at a time, sized at a fixed 50%
+of total holdings (v3; v2 used 25% — see the v3 note above). A buy needs all of: an uptrend (close above the
 slow EMA and fast EMA above slow EMA), strong momentum (more than
 +2% over 8 candles) with the 24-candle drift also above +0.5%, calm
 volatility (under 1.5% per candle), at least 12 candles of history,
@@ -54,9 +86,10 @@ A position is sold in full when any of these fire:
 The score is final BTC times (1 - worst drawdown), so a deep dip
 multiplies away gains. If estimated equity falls more than 1% below
 its peak, the bot sells every position and stays out until the
-drawdown recovers to under a third of that limit. With one 25%
-position, a single bad round trip costs well under 1% of equity, so
-the guard is a backstop rather than the main exit.
+drawdown recovers to under a third of that limit. With one 50%
+position (v3), a single hard-stopped round trip costs about 1% of
+equity — right at the guard — so the guard stays a backstop rather
+than the main exit.
 
 ## Prize eligibility
 

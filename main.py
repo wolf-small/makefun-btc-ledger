@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot v2: selective momentum, one position, tight risk caps.
+"""BTC Ledger bot v3: selective momentum, one half-size position, tight risk caps.
 
 Reads one JSON candle per line on stdin (ETH/SOL/RAY quoted in pBTC),
 answers exactly one JSON decision per line on stdout. Deterministic,
 stdlib only.
 
-What changed from v1 (see STRATEGY.md): v1 churned 34 trades on the
-practice window and finished below simply holding BTC. v2 trades far
-less: one position at a time, fixed 25% size, entries only on strong
+What changed from v2 (see STRATEGY.md): the entry/exit rules are the
+same selective system — one position at a time, entries only on strong
 confirmed momentum (+2% over 8 candles with the 24-candle drift also
-positive), a 48-step cool-off after every sell, a 2% hard stop and a
-1.5% trailing stop, and a 1% portfolio drawdown guard. On the practice
-window this finished above 1.0 BTC with under 0.6% drawdown while
-staying within ~0.5% of cash on a mirrored (falling-market) stress
-window, so the downside stays close to cash if the final window does
-not trend.
+positive), a 48-step cool-off after every sell, a 2% hard stop, a 1.5%
+trailing stop and a 1% portfolio drawdown guard. The one change is
+size: v2 risked 25% of holdings per trade and finished the practice
+window at 1.021 BTC (score 1.0156) while the window's assets rose
+7-10% against BTC — the stops, not the size, were what kept its
+drawdown at 0.53%. v3 sizes at 50%: a single stopped trade now costs
+about 1% of equity (50% x the 2% hard stop), which is exactly where
+the drawdown guard sits, so the guard still caps the damage while a
+winning trend pays twice what v2 collected. On the practice window
+v3 scores 1.031 (final 1.042, drawdown 1.04%); on a mirrored
+falling-market window it stays within ~1.1% of cash, close to v2's
+~0.7%, because the momentum gate keeps it out of downtrends.
 """
 
 import json
@@ -38,15 +43,15 @@ TRAIL_STOP = 0.015        # exit if close falls 1.5% below peak close since entr
 MIN_HOLD_STEPS = 8        # trend/momentum exits wait this long (stops do not)
 COOLDOWN_STEPS = 48       # steps to wait after a sell before re-entering
 DD_LIMIT = 0.01           # exit all if est. equity drops 1% below peak
-MAX_EXPOSURE = 0.25
-BUY_PCT = 25
+MAX_EXPOSURE = 0.50       # v3: one position may reach half of holdings
+BUY_PCT = 50              # v3: fixed 50% size (v2 used 25%)
 PROBE_PCT = 20
 PROBE_STEP = 2            # step index at which to force a first trade
 FINAL_END_MS = 1797259200000  # 2026-12-14T12:00:00Z, last final close
 NO_BUY_TAIL_MS = 30 * 60 * 1000
-# v2 tuned on the practice window only for plain, round thresholds;
-# parameters sit on a plateau (nearby values score the same), and the
-# strategy was checked on both halves of the window and on a mirrored
+# v3 keeps v2's plain, round thresholds (they sit on a plateau: nearby
+# values score the same) and changes only the position size, which was
+# re-checked on both halves of the practice window and on a mirrored
 # falling-market window before being adopted.
 
 
@@ -249,8 +254,10 @@ class Bot:
         # a long cool-off after the last sell of this asset.
         fast_above = st.fast is not None and st.slow is not None \
             and st.fast > st.slow
+        close_above_fast = st.fast is not None and close_price > st.fast
         cooled = step - st.last_sell_step >= COOLDOWN_STEPS
-        if not holding and uptrend and fast_above and cooled \
+        if not holding and uptrend and fast_above and close_above_fast \
+                and cooled \
                 and mom > MOM_MIN and mom_long > MOM_LONG_MIN \
                 and not near_end and not self.risk_off \
                 and len(st.closes) > SLOW_SPAN \
