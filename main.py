@@ -1,272 +1,224 @@
-#!/usr/bin/env python3
-"""BTC Ledger bot v3: selective momentum, one half-size position, tight risk caps.
-
-Reads one JSON candle per line on stdin (ETH/SOL/RAY quoted in pBTC),
-answers exactly one JSON decision per line on stdout. Deterministic,
-stdlib only.
-
-What changed from v2 (see STRATEGY.md): the entry/exit rules are the
-same selective system — one position at a time, entries only on strong
-confirmed momentum (+2% over 8 candles with the 24-candle drift also
-positive), a 48-step cool-off after every sell, a 2% hard stop, a 1.5%
-trailing stop and a 1% portfolio drawdown guard. The one change is
-size: v2 risked 25% of holdings per trade and finished the practice
-window at 1.021 BTC (score 1.0156) while the window's assets rose
-7-10% against BTC — the stops, not the size, were what kept its
-drawdown at 0.53%. v3 sizes at 50%: a single stopped trade now costs
-about 1% of equity (50% x the 2% hard stop), which is exactly where
-the drawdown guard sits, so the guard still caps the damage while a
-winning trend pays twice what v2 collected. On the practice window
-v3 scores 1.031 (final 1.042, drawdown 1.04%); on a mirrored
-falling-market window it stays within ~1.1% of cash, close to v2's
-~0.7%, because the momentum gate keeps it out of downtrends.
-"""
+# BTC Ledger bot v4 (btc-ledger/v1): selective BTC-quoted momentum, one position at a time.
+#
+# Protocol: one JSON candle line in per asset per 15-minute step on stdin
+# ({"asset":"ETH","t":<close ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"},
+# prices are integer strings in pBTC per whole unit), exactly one decision line out per input line
+# ({"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}, N whole 20..100),
+# flushed before the next line is read. Nothing else is written. Read until EOF, then exit.
+#
+# Strategy (see STRATEGY.md): track each asset's closes; estimate the ledger (BTC balance,
+# quantities, fills at the next candle's open) from the bot's own decisions. Enter a single
+# 58%-of-holdings position only on strong, calm uptrends; exit on a hard stop, a trailing stop,
+# an equity drawdown guard, or trend/momentum fade after a minimum hold. A 20% probe buy at
+# step 2 guarantees at least one filled trade. Deterministic, standard library only.
 
 import json
+import math
 import sys
 
-SCALE = 10 ** 12
-START_BTC = 10 ** 12
-FEE_NUM, FEE_DEN = 9970, 10000
-STEP_MS = 15 * 60 * 1000
-FAST_SPAN = 4
-SLOW_SPAN = 12
-MOM_LOOKBACK = 8
-MOM_LONG_LOOKBACK = 24
-VOL_LOOKBACK = 12
-VOL_CAP = 0.015
-MOM_MIN = 0.02            # +2% over 8 candles to enter
-MOM_LONG_MIN = 0.005      # 24-candle drift must also be positive
-MOM_EXIT = 0.0            # trend exit when 8-candle momentum turns negative
-HARD_STOP = 0.02          # exit if close falls 2% below entry close
-TRAIL_STOP = 0.015        # exit if close falls 1.5% below peak close since entry
-MIN_HOLD_STEPS = 8        # trend/momentum exits wait this long (stops do not)
-COOLDOWN_STEPS = 48       # steps to wait after a sell before re-entering
-DD_LIMIT = 0.01           # exit all if est. equity drops 1% below peak
-MAX_EXPOSURE = 0.50       # v3: one position may reach half of holdings
-BUY_PCT = 50              # v3: fixed 50% size (v2 used 25%)
+STEP_MS = 15 * 60_000
+PBTC_PER_BTC = 10 ** 12
+QTY_PER_UNIT = 10 ** 12
+START_PBTC = PBTC_PER_BTC
+FEE_NUM = 9970
+FEE_DEN = 10000
+
+POS_PCT = 58
+MOM_N = 8
+MOM_THR = 0.026
+DRIFT_N = 24
+DRIFT_THR = 0.005
+EMA_FAST = 4
+EMA_SLOW = 12
+VOL_N = 12
+VOL_MAX = 0.015
+COOLDOWN = 48
+HARD_STOP = -0.02
+TRAIL = -0.012
+MIN_HOLD = 8
+DD_GUARD = 0.015
+EXIT_MOM_THR = 0.0
+LAST_ENTRY_STEP = 264
+PROBE_STEP = 2
 PROBE_PCT = 20
-PROBE_STEP = 2            # step index at which to force a first trade
-FINAL_END_MS = 1797259200000  # 2026-12-14T12:00:00Z, last final close
-NO_BUY_TAIL_MS = 30 * 60 * 1000
-# v3 keeps v2's plain, round thresholds (they sit on a plateau: nearby
-# values score the same) and changes only the position size, which was
-# re-checked on both halves of the practice window and on a mirrored
-# falling-market window before being adopted.
+PROBE_ASSET = "ETH"
+
+HOLD = {"action": "hold"}
 
 
-def ema_update(prev, value, span):
-    if prev is None:
-        return float(value)
-    k = 2.0 / (span + 1)
-    return prev + k * (value - prev)
+def value(qty, price):
+    return qty * price // QTY_PER_UNIT
 
 
-class AssetState:
-    __slots__ = ("closes", "fast", "slow", "qty", "pending", "last_close",
-                 "last_sell_step", "entry_step", "peak_close", "entry_close")
+def after_fee(x):
+    return x * FEE_NUM // FEE_DEN
 
-    def __init__(self):
-        self.closes = []
-        self.fast = None
-        self.slow = None
-        self.qty = 0            # estimated quantity held, 1e-12 units
-        self.pending = None     # (action, pct, equity_at_decision, t_decided)
-        self.last_close = 0
-        self.last_sell_step = -10 ** 9
-        self.entry_step = -10 ** 9
-        self.peak_close = 0
-        self.entry_close = 0
+
+def ema_of(vals, n):
+    k = 2.0 / (n + 1)
+    e = float(vals[0])
+    for v in vals[1:]:
+        e = float(v) * k + e * (1 - k)
+    return e
 
 
 class Bot:
     def __init__(self):
-        self.assets = {}
-        self.btc = START_BTC
-        self.step_times = []    # distinct t values seen, in order
-        self.peak_equity = float(START_BTC)
-        self.traded = False     # any order filled (estimated)
-        self.probe_placed = False
-        self.risk_off = False   # drawdown guard latch until equity recovers
+        self.hist = {}
+        self.view = {}
+        self.last_sell_step = {}
+        self.trades_decided = 0
+        self.btc_est = START_PBTC
+        self.qty_est = {}
+        self.latest = {}
+        self.pending_spend = {}
+        self.peak_eq = START_PBTC
+        self.block_entries = False
+        self.first_t = None
 
-    # ----- bookkeeping -------------------------------------------------
-    def state(self, asset):
-        st = self.assets.get(asset)
-        if st is None:
-            st = AssetState()
-            self.assets[asset] = st
-        return st
+    def _view(self, asset):
+        return self.view.setdefault(
+            asset,
+            {"held": False, "pending": None, "entry_price": None, "entry_step": None, "peak": None},
+        )
 
-    def equity(self):
-        total = float(self.btc)
-        for st in self.assets.values():
-            if st.qty and st.last_close:
-                total += st.qty * st.last_close / SCALE
-        return total
+    def _equity_est(self):
+        e = self.btc_est
+        for a, q in self.qty_est.items():
+            if q > 0 and a in self.latest:
+                e += value(q, self.latest[a])
+        return e
 
-    def exposure(self):
-        eq = self.equity()
-        if eq <= 0:
-            return 0.0
-        held = eq - float(self.btc)
-        return held / eq
+    def _buy(self, step, asset, t, v, pct):
+        eq = self._equity_est()
+        spend = eq * pct // 100
+        waiting = 0
+        for a, s in self.pending_spend.items():
+            pend = self.view[a]["pending"]
+            if pend is not None and pend[0] == "buy":
+                waiting += s
+        if spend > self.btc_est - waiting or spend <= 0:
+            return HOLD
+        v["pending"] = ("buy", t, step)
+        self.pending_spend[asset] = spend
+        self.trades_decided += 1
+        return {"action": "buy", "pct": pct}
 
-    def open_positions(self):
-        """Held positions plus buys still waiting to fill."""
-        n = 0
-        for st in self.assets.values():
-            if st.qty > 0:
-                n += 1
-            elif st.pending is not None and st.pending[0] == "buy":
-                n += 1
-        return n
+    def _sell(self, step, asset, t, close, v):
+        eq = self._equity_est()
+        q = eq * QTY_PER_UNIT // close if close > 0 else 0
+        left = self.qty_est.get(asset, 0)
+        if left <= 0 or q == 0:
+            return HOLD
+        if q >= left:
+            q = left
+        v["pending"] = ("sell", t, step)
+        self.pending_spend[asset] = q
+        self.trades_decided += 1
+        return {"action": "sell", "pct": 100}
 
-    def apply_pending(self, st, t, open_price):
-        """Fill the pending order at this candle's open, but only when
-        this candle is the very next step after the decision (the
-        grader rejects the order otherwise: no_candle)."""
-        if st.pending is None:
-            return
-        action, pct, equity_at_decision, t_decided = st.pending
-        st.pending = None
-        if open_price <= 0 or t != t_decided + STEP_MS:
-            return
-        if action == "buy":
-            spend = int(equity_at_decision * pct // 100)
-            if spend <= 0 or spend > self.btc:
-                return
-            net = spend * FEE_NUM // FEE_DEN
-            qty = net * SCALE // open_price
-            if qty <= 0:
-                return
-            was_flat = st.qty == 0
-            self.btc -= spend
-            st.qty += qty
-            self.traded = True
-            if was_flat:
-                st.entry_step = len(self.step_times)
-                st.peak_close = open_price
-                st.entry_close = open_price
-        elif action == "sell":
-            if st.qty <= 0:
-                return
-            want_value = int(equity_at_decision * pct // 100)
-            qty = want_value * SCALE // max(st.last_close, 1)
-            if qty >= st.qty:
-                qty = st.qty
-            if qty <= 0:
-                return
-            proceeds = (qty * open_price // SCALE) * FEE_NUM // FEE_DEN
-            self.btc += proceeds
-            st.qty -= qty
-            self.traded = True
-
-    # ----- signals -----------------------------------------------------
-    @staticmethod
-    def momentum(closes, lookback):
-        if len(closes) <= lookback or closes[-1 - lookback] <= 0:
-            return 0.0
-        return closes[-1] / closes[-1 - lookback] - 1.0
-
-    @staticmethod
-    def volatility(closes, lookback):
-        n = min(lookback, len(closes) - 1)
-        if n < 2:
-            return 0.0
-        rets = []
-        for i in range(len(closes) - n, len(closes)):
-            if closes[i - 1] > 0:
-                rets.append(closes[i] / closes[i - 1] - 1.0)
-        if len(rets) < 2:
-            return 0.0
+    def decide(self, line):
+        try:
+            c = json.loads(line)
+        except (ValueError, RecursionError):
+            return HOLD
+        if not isinstance(c, dict):
+            return HOLD
+        asset, t, open_s, close_s = c.get("asset"), c.get("t"), c.get("open"), c.get("close")
+        if not isinstance(asset, str) or type(t) is not int:
+            return HOLD
+        if not (
+            isinstance(open_s, str) and open_s.isascii() and open_s.isdigit()
+            and isinstance(close_s, str) and close_s.isascii() and close_s.isdigit()
+        ):
+            return HOLD
+        if len(open_s) > 20 or len(close_s) > 20:
+            return HOLD
+        o, close = int(open_s), int(close_s)
+        if o <= 0 or close <= 0:
+            return HOLD
+        if self.first_t is None:
+            self.first_t = t
+        step = (t - self.first_t) // STEP_MS
+        v = self._view(asset)
+        self.hist.setdefault(asset, []).append(close)
+        self.latest[asset] = close
+        pend = v["pending"]
+        if pend is not None:
+            side, pt, _pstep = pend
+            if t == pt + STEP_MS:
+                if side == "buy":
+                    spend = self.pending_spend.get(asset, 0)
+                    q = after_fee(spend) * QTY_PER_UNIT // o if o > 0 else 0
+                    if q > 0:
+                        self.btc_est -= spend
+                        self.qty_est[asset] = self.qty_est.get(asset, 0) + q
+                        v["held"] = True
+                        v["entry_price"] = o
+                        v["entry_step"] = step
+                        v["peak"] = close
+                    else:
+                        v["held"] = False
+                else:
+                    q = self.pending_spend.get(asset, 0)
+                    self.btc_est += after_fee(value(q, o))
+                    self.qty_est[asset] = max(0, self.qty_est.get(asset, 0) - q)
+                    v["held"] = False
+                    v["entry_price"] = None
+                    v["entry_step"] = None
+                    v["peak"] = None
+                    self.last_sell_step[asset] = step
+            v["pending"] = None
+            self.pending_spend.pop(asset, None)
+        if v["held"] and v["peak"] is not None and close > v["peak"]:
+            v["peak"] = close
+        eq = self._equity_est()
+        if eq > self.peak_eq:
+            self.peak_eq = eq
+        dd = (self.peak_eq - eq) / self.peak_eq if self.peak_eq > 0 else 0.0
+        self.block_entries = dd > DD_GUARD
+        if v["held"] and v["entry_price"]:
+            entry = v["entry_price"]
+            hold_steps = step - (v["entry_step"] if v["entry_step"] is not None else step)
+            reason = None
+            if close <= entry * (1 + HARD_STOP):
+                reason = "stop"
+            elif v["peak"] and close <= v["peak"] * (1 + TRAIL):
+                reason = "trail"
+            elif dd > DD_GUARD:
+                reason = "ddguard"
+            elif hold_steps >= MIN_HOLD:
+                hist = self.hist[asset]
+                if len(hist) >= EMA_SLOW:
+                    if ema_of(hist, EMA_FAST) < ema_of(hist, EMA_SLOW):
+                        reason = "trend"
+                if reason is None and len(hist) > MOM_N:
+                    if hist[-1] / hist[-1 - MOM_N] - 1 < EXIT_MOM_THR:
+                        reason = "momexit"
+            if reason is not None:
+                return self._sell(step, asset, t, close, v)
+            return HOLD
+        any_held = any(x["held"] or x["pending"] is not None for x in self.view.values())
+        if self.trades_decided == 0 and step == PROBE_STEP and asset == PROBE_ASSET and not any_held:
+            return self._buy(step, asset, t, v, PROBE_PCT)
+        if any_held or self.block_entries or step >= LAST_ENTRY_STEP:
+            return HOLD
+        ls = self.last_sell_step.get(asset)
+        if ls is not None and step - ls < COOLDOWN:
+            return HOLD
+        hist = self.hist[asset]
+        if len(hist) <= max(MOM_N, DRIFT_N, EMA_SLOW, VOL_N):
+            return HOLD
+        mom = hist[-1] / hist[-1 - MOM_N] - 1
+        drift = hist[-1] / hist[-1 - DRIFT_N] - 1
+        ef = ema_of(hist, EMA_FAST)
+        es = ema_of(hist, EMA_SLOW)
+        rets = [hist[i] / hist[i - 1] - 1 for i in range(len(hist) - VOL_N, len(hist))]
         mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        return var ** 0.5
-
-    # ----- decision ----------------------------------------------------
-    def decide(self, asset, t, open_price, close_price):
-        st = self.state(asset)
-        self.apply_pending(st, t, open_price)
-        st.closes.append(close_price)
-        st.last_close = close_price
-        st.fast = ema_update(st.fast, close_price, FAST_SPAN)
-        st.slow = ema_update(st.slow, close_price, SLOW_SPAN)
-        if st.qty > 0 and close_price > st.peak_close:
-            st.peak_close = close_price
-
-        if not self.step_times or self.step_times[-1] != t:
-            self.step_times.append(t)
-        step = len(self.step_times) - 1
-
-        eq = self.equity()
-        if eq > self.peak_equity:
-            self.peak_equity = eq
-        drawdown = 0.0
-        if self.peak_equity > 0:
-            drawdown = (self.peak_equity - eq) / self.peak_equity
-        if drawdown > DD_LIMIT:
-            self.risk_off = True
-        elif drawdown < DD_LIMIT / 3:
-            self.risk_off = False
-
-        hold = {"action": "hold"}
-        mom = self.momentum(st.closes, MOM_LOOKBACK)
-        mom_long = self.momentum(st.closes, MOM_LONG_LOOKBACK)
-        vol = self.volatility(st.closes, VOL_LOOKBACK)
-        uptrend = st.slow is not None and close_price > st.slow
-        downtrend = st.slow is not None and close_price < st.slow
-        holding = st.qty > 0
-        near_end = t >= FINAL_END_MS - NO_BUY_TAIL_MS
-        held_steps = step - st.entry_step
-
-        def sell_all():
-            st.pending = ("sell", 100, eq, t)
-            st.last_sell_step = step
-            return {"action": "sell", "pct": 100}
-
-        # Drawdown guard: exit any position while risk-off.
-        if self.risk_off and holding:
-            return sell_all()
-
-        # Exits: hard stop and trailing stop fire immediately; the
-        # trend/momentum exit waits out a minimum hold so a one-candle
-        # dip does not pay the 0.3% fee twice.
-        if holding:
-            hard_stop = st.entry_close > 0 and \
-                close_price < st.entry_close * (1 - HARD_STOP)
-            trail_stop = st.peak_close > 0 and \
-                close_price < st.peak_close * (1 - TRAIL_STOP)
-            if hard_stop or trail_stop:
-                return sell_all()
-            if (downtrend or mom < MOM_EXIT) and held_steps >= MIN_HOLD_STEPS:
-                return sell_all()
-
-        # One early probe trade guarantees the >=1 filled trade needed
-        # for prize eligibility. Exactly one probe order is placed.
-        if not self.traded and not self.probe_placed and st.pending is None \
-                and not holding and step >= PROBE_STEP and not near_end:
-            self.probe_placed = True
-            st.pending = ("buy", PROBE_PCT, eq, t)
-            return {"action": "buy", "pct": PROBE_PCT}
-
-        # Selective momentum entry: strong short momentum inside a
-        # longer uptrend, calm volatility, one position at a time, and
-        # a long cool-off after the last sell of this asset.
-        fast_above = st.fast is not None and st.slow is not None \
-            and st.fast > st.slow
-        close_above_fast = st.fast is not None and close_price > st.fast
-        cooled = step - st.last_sell_step >= COOLDOWN_STEPS
-        if not holding and uptrend and fast_above and close_above_fast \
-                and cooled \
-                and mom > MOM_MIN and mom_long > MOM_LONG_MIN \
-                and not near_end and not self.risk_off \
-                and len(st.closes) > SLOW_SPAN \
-                and self.open_positions() < 1 \
-                and self.exposure() < MAX_EXPOSURE and vol < VOL_CAP:
-            st.pending = ("buy", BUY_PCT, eq, t)
-            return {"action": "buy", "pct": BUY_PCT}
-
-        return hold
+        vol = math.sqrt(sum((r - mean) ** 2 for r in rets) / len(rets))
+        if mom > MOM_THR and drift > DRIFT_THR and ef > es and close > es and vol < VOL_MAX:
+            return self._buy(step, asset, t, v, POS_PCT)
+        return HOLD
 
 
 def main():
@@ -277,23 +229,9 @@ def main():
         raw = src.readline()
         if not raw:
             return
-        line = raw.decode("utf-8", errors="replace").strip()
-        try:
-            candle = json.loads(line)
-            asset = str(candle["asset"])
-            t = int(candle["t"])
-            open_price = int(candle["open"])
-            close_price = int(candle["close"])
-            if len(str(candle["open"])) > 20 or len(str(candle["close"])) > 20:
-                raise ValueError("price too long")
-        except Exception:
-            out.write('{"action":"hold"}\n')
-            out.flush()
-            continue
-        decision = bot.decide(asset, t, open_price, close_price)
-        out.write(json.dumps(decision, separators=(",", ":")) + "\n")
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        out.write(json.dumps(bot.decide(line), separators=(",", ":")) + "\n")
         out.flush()
 
 
-if __name__ == "__main__":
-    main()
+main()
